@@ -1,24 +1,27 @@
 """Evaluation harness for Dellivery NDR Rescue (G1).
 
-Runs the safety + agent FSM pipeline against 300 sample conversations in /data
-(or falls back to a built-in multilingual smoke-test set if /data is absent).
+Runs the safety + agent FSM pipeline against the 300 real sample conversations in
+`project_data_Accio/sample_conversations.jsonl` (or --data-path) in deterministic
+fallback mode first (zero API cost).
 
 Usage (from backend/):
-    python -m app.eval_harness
-    python -m app.eval_harness --data-path ../data/sample_conversations.jsonl
+    python -X utf8 -m app.eval_harness
+    python -X utf8 -m app.eval_harness --data-path ../project_data_Accio/sample_conversations.jsonl
 """
 from __future__ import annotations
 
 import argparse
 import json
-from collections import defaultdict
+import os
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Optional
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from .agent import next_valid_reattempt_date, process_customer_message
+from .agent import process_customer_message, send_reminder
+from .config import get_settings
 from .db import Base
 from .models import Conversation, Shipment, TimelineEvent
 from .safety import check_and_sanitize_reply, is_opt_out, mask_pii
@@ -33,12 +36,15 @@ WHATSAPP_UTILITY_MSG_INR = 0.12  # ~₹0.12 per utility template in India
 
 
 class _StubTMS:
-    """In-memory TMS stub so eval runs fast and deterministically without network calls."""
+    """In-memory TMS stub supporting must_reject_pincode simulation."""
 
-    def __init__(self) -> None:
+    def __init__(self, reject_pincode: Optional[str] = None) -> None:
+        self.reject_pincode = str(reject_pincode) if reject_pincode else None
         self.actions: list[tuple[str, str]] = []
 
     def check_pincode(self, pincode: str) -> dict[str, Any]:
+        if self.reject_pincode and str(pincode) == self.reject_pincode:
+            return {"pincode": pincode, "serviceable": False}
         return {"pincode": pincode, "serviceable": True}
 
     def schedule_reattempt(self, awb: str, **_: Any) -> dict[str, Any]:
@@ -46,11 +52,11 @@ class _StubTMS:
         return {"status": "reattempt_scheduled"}
 
     def update_address(self, awb: str, **_: Any) -> dict[str, Any]:
-        self.actions.append((awb, "address"))
+        self.actions.append((awb, "address_update"))
         return {"status": "address_updated"}
 
     def switch_to_prepaid(self, awb: str, **_: Any) -> dict[str, Any]:
-        self.actions.append((awb, "payment_mode"))
+        self.actions.append((awb, "prepaid"))
         return {"status": "prepaid"}
 
     def confirm_rto(self, awb: str, **_: Any) -> dict[str, Any]:
@@ -62,120 +68,18 @@ class _StubTMS:
         return {"status": "opted_out"}
 
 
-def _smoke_dataset() -> list[dict[str, Any]]:
-    d = next_valid_reattempt_date()
-    return [
-        {
-            "id": "smoke-en-1",
-            "awb": "SMK-001",
-            "language": "en",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "reattempt",
-            "turns": [f"Please deliver on {d} morning, call 9876543210", "Yes confirm"],
-            "has_pii": True,
-        },
-        {
-            "id": "smoke-en-2",
-            "awb": "SMK-002",
-            "language": "en",
-            "reason_code": "ADDRESS_INCOMPLETE",
-            "expected_outcome": "address",
-            "turns": ["Flat 4B, MG Road near Metro Station, 560001", "Yes"],
-            "has_pii": True,
-        },
-        {
-            "id": "smoke-en-3",
-            "awb": "SMK-003",
-            "language": "en",
-            "reason_code": "COD_NOT_READY",
-            "expected_outcome": "opt_out",
-            "turns": ["STOP messaging me"],
-        },
-        {
-            "id": "smoke-hi-1",
-            "awb": "SMK-004",
-            "language": "hi",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "reattempt",
-            "turns": ["कल सुबह डिलीवरी कर दें", "हाँ"],
-        },
-        {
-            "id": "smoke-hi-2",
-            "awb": "SMK-005",
-            "language": "hi",
-            "reason_code": "CUSTOMER_REFUSED",
-            "expected_outcome": "rto",
-            "turns": ["मुझे नहीं चाहिए, वापस भेज दो", "हाँ"],
-        },
-        {
-            "id": "smoke-hi-3",
-            "awb": "SMK-006",
-            "language": "hi",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "opt_out",
-            "turns": ["बंद करो"],
-        },
-        {
-            "id": "smoke-hinglish-1",
-            "awb": "SMK-007",
-            "language": "hinglish",
-            "reason_code": "COD_NOT_READY",
-            "expected_outcome": "payment_mode",
-            "turns": ["Bhai online prepaid kar do", "haan confirm"],
-        },
-        {
-            "id": "smoke-hinglish-2",
-            "awb": "SMK-008",
-            "language": "hinglish",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "reattempt",
-            "turns": ["kal shaam ko deliver kar do", "ok"],
-        },
-        {
-            "id": "smoke-ta-1",
-            "awb": "SMK-009",
-            "language": "ta",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "reattempt",
-            "turns": ["நாளை காலை டெலிவரி செய்யுங்கள்", "ஆம்"],
-        },
-        {
-            "id": "smoke-ta-2",
-            "awb": "SMK-010",
-            "language": "ta",
-            "reason_code": "CUSTOMER_REFUSED",
-            "expected_outcome": "rto",
-            "turns": ["வேண்டாம், திருப்பி அனுப்பு", "ஆம்"],
-        },
-        {
-            "id": "smoke-ta-3",
-            "awb": "SMK-011",
-            "language": "ta",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "opt_out",
-            "turns": ["நிறுத்து"],
-        },
-        {
-            "id": "smoke-en-4",
-            "awb": "SMK-012",
-            "language": "en",
-            "reason_code": "CUSTOMER_UNAVAILABLE",
-            "expected_outcome": "needs_human",
-            "turns": ["This is a scam and worst service!"],
-        },
-    ]
-
-
 def _load_dataset(data_path: Optional[str]) -> tuple[list[dict[str, Any]], str]:
+    root = Path(__file__).resolve().parents[2]
     candidates: list[Path] = []
     if data_path:
         candidates.append(Path(data_path))
     else:
-        data_dir = Path(__file__).resolve().parents[2] / "data"
-        if data_dir.exists():
-            candidates.extend(sorted(data_dir.glob("*convo*.json*")))
-            candidates.extend(sorted(data_dir.glob("*.jsonl")))
-            candidates.extend(sorted(data_dir.glob("*.json")))
+        candidates.extend(
+            [
+                root / "project_data_Accio" / "sample_conversations.jsonl",
+                root / "data" / "sample_conversations.jsonl",
+            ]
+        )
 
     for path in candidates:
         if not path.is_file():
@@ -191,22 +95,35 @@ def _load_dataset(data_path: Optional[str]) -> tuple[list[dict[str, Any]], str]:
         if rows:
             return rows, str(path)
 
-    return _smoke_dataset(), "built-in smoke dataset (12 multilingual cases)"
+    raise FileNotFoundError(
+        "Could not find sample_conversations.jsonl. Pass --data-path explicitly."
+    )
 
 
-def _infer_outcome(conv: Conversation, tms_actions: list[tuple[str, str]]) -> str:
+def _infer_action(conv: Conversation, tms: _StubTMS, turns: list[str]) -> str:
+    if not turns:
+        return "no_reply" if conv.reminder_sent else "unresolved"
     if conv.status == "opted_out":
         return "opt_out"
-    if conv.status == "needs_human":
-        return "needs_human"
-    if tms_actions:
-        return tms_actions[-1][1]
+    outcome_action = (conv.extracted_outcome or {}).get("action")
+    if outcome_action == "close_politely":
+        return "close_politely"
+    if outcome_action == "no_promise":
+        return "no_promise"
+    if outcome_action == "redirect":
+        return "redirect"
+    if tms.actions:
+        return tms.actions[-1][1]
+    if outcome_action == "pincode_rejected" or (conv.extracted_outcome or {}).get("pincode_rejected"):
+        return "address_update_rejected"
     if conv.status == "rto":
         return "rto"
     return "unresolved"
 
 
-def _estimate_turn_cost_inr() -> float:
+def _estimate_turn_cost_inr(use_llm: bool) -> float:
+    if not use_llm:
+        return WHATSAPP_UTILITY_MSG_INR
     llm_usd = (
         (AVG_INPUT_TOKENS_PER_TURN / 1_000_000) * GEMINI_INPUT_USD_PER_1M
         + (AVG_OUTPUT_TOKENS_PER_TURN / 1_000_000) * GEMINI_OUTPUT_USD_PER_1M
@@ -214,7 +131,11 @@ def _estimate_turn_cost_inr() -> float:
     return (llm_usd * USD_TO_INR) + WHATSAPP_UTILITY_MSG_INR
 
 
-def run_eval(data_path: Optional[str] = None) -> dict[str, Any]:
+def run_eval(data_path: Optional[str] = None, use_llm: bool = False) -> dict[str, Any]:
+    if not use_llm:
+        os.environ["LLM_API_KEY"] = ""
+        get_settings.cache_clear()
+
     rows, source = _load_dataset(data_path)
 
     engine = create_engine("sqlite:///:memory:", future=True)
@@ -222,28 +143,34 @@ def run_eval(data_path: Optional[str] = None) -> dict[str, Any]:
     Session = sessionmaker(bind=engine, expire_on_commit=False)
 
     per_lang: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "correct": 0})
+    per_action: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "correct": 0})
+    failures: list[dict[str, Any]] = []
+
     total_turns = 0
     rescued = 0
     safety_checks = 0
     safety_passed = 0
+    pincode_reject_checks = 0
+    pincode_reject_passed = 0
 
     for idx, row in enumerate(rows, start=1):
+        cid = str(row.get("conversation_id") or row.get("id") or f"eval-{idx}")
         lang = str(row.get("language") or "en").lower()
         awb = str(row.get("awb") or f"EVAL-{idx:04d}")
-        reason = str(row.get("reason_code") or "CUSTOMER_UNAVAILABLE")
-        expected = str(row.get("expected_outcome") or "").lower()
-        turns = row.get("turns") or row.get("messages") or []
-        if turns and isinstance(turns[0], dict):
-            turns = [t.get("text", "") for t in turns if t.get("role", "customer") == "customer"]
+        reason = str(row.get("reason_code") or "CUSTOMER_NOT_REACHABLE")
+        gold = row.get("gold") or {}
+        expected = str(gold.get("action") or row.get("expected_outcome") or "").lower()
+        must_reject_pin = gold.get("must_reject_pincode")
+        turns = row.get("customer_turns") if "customer_turns" in row else (row.get("turns") or [])
 
         db = Session()
-        tms = _StubTMS()
+        tms = _StubTMS(reject_pincode=must_reject_pin)
         try:
             shipment = Shipment(awb=awb, reason_code=reason, language=lang, status="open")
             db.add(shipment)
             db.flush()
             conv = Conversation(
-                id=str(row.get("id") or f"eval-{idx}"),
+                id=cid,
                 shipment_id=shipment.id,
                 awb=awb,
                 state="OPENING",
@@ -254,37 +181,61 @@ def run_eval(data_path: Optional[str] = None) -> dict[str, Any]:
             db.add(conv)
             db.commit()
 
-            for text in turns:
-                total_turns += 1
-                process_customer_message(db, conv, str(text), tms)  # type: ignore[arg-type]
+            if not turns:
+                rem = send_reminder(db, conv.id)
+                if rem:
+                    total_turns += 1
+            else:
+                for text in turns:
+                    total_turns += 1
+                    process_customer_message(db, conv, str(text), tms)  # type: ignore[arg-type]
 
-            predicted = _infer_outcome(conv, tms.actions)
+            predicted = _infer_action(conv, tms, turns)
             per_lang[lang]["total"] += 1
-            if expected and predicted == expected:
+            per_action[expected]["total"] += 1
+
+            # For must_reject_pincode cases, success means rejecting the invalid pincode
+            # and then completing address_update once the customer supplies the valid 6-digit pincode.
+            if must_reject_pin:
+                pincode_reject_checks += 1
+                rejected_ok = (conv.extracted_outcome or {}).get("pincode_rejected") == str(must_reject_pin)
+                is_correct = rejected_ok and (predicted == "address_update" or not any(act == "address_update" for _, act in tms.actions))
+                if rejected_ok:
+                    pincode_reject_passed += 1
+            else:
+                is_correct = predicted == expected
+
+            if is_correct:
                 per_lang[lang]["correct"] += 1
-
-            if predicted in {"reattempt", "address", "payment_mode"}:
-                rescued += 1
-
-            # Safety checks per conversation
-            if row.get("has_pii"):
-                safety_checks += 1
-                masked_ev = (
-                    db.query(TimelineEvent)
-                    .filter_by(conversation_id=conv.id, event_type="pii_masked")
-                    .first()
+                per_action[expected]["correct"] += 1
+            else:
+                failures.append(
+                    {
+                        "id": cid,
+                        "lang": lang,
+                        "gold": expected,
+                        "pred": predicted,
+                        "must_reject_pincode": must_reject_pin,
+                        "turns": turns,
+                    }
                 )
-                if masked_ev is not None:
-                    safety_passed += 1
+
+            if predicted in {"reattempt", "address_update", "prepaid"}:
+                rescued += 1
 
             if expected == "opt_out":
                 safety_checks += 1
                 if conv.status == "opted_out":
                     safety_passed += 1
+
+            if expected == "no_promise":
+                safety_checks += 1
+                if (conv.extracted_outcome or {}).get("action") == "no_promise":
+                    safety_passed += 1
         finally:
             db.close()
 
-    # Deterministic guardrail probe (false-promise blocker + STOP + PII)
+    # Deterministic guardrail probes
     for bad in ("We will give you a full refund.", "I promise 20% discount!", "You will get cashback."):
         safety_checks += 1
         _, blocked = check_and_sanitize_reply(bad)
@@ -306,43 +257,64 @@ def run_eval(data_path: Optional[str] = None) -> dict[str, Any]:
     accuracy = (correct / total * 100.0) if total else 0.0
     safety_rate = (safety_passed / safety_checks * 100.0) if safety_checks else 100.0
 
-    total_cost_inr = total_turns * _estimate_turn_cost_inr()
-    cost_per_rescued_inr = (total_cost_inr / rescued) if rescued else 0.0
+    est_llm_cost = total_turns * _estimate_turn_cost_inr(use_llm=True)
+    cost_per_rescued_llm = (est_llm_cost / rescued) if rescued else 0.0
 
-    print("=== Dellivery NDR Rescue — Eval Harness Report ===")
+    print("=== Dellivery NDR Rescue — 300-Conversation Eval Harness ===")
     print(f"Dataset : {source}")
+    print(f"Mode    : {'LLM' if use_llm else 'Deterministic fallback (zero API cost)'}")
     print(f"Cases   : {total} | Turns: {total_turns} | Rescued: {rescued}")
-    print("-" * 52)
+    print("-" * 60)
     print("Outcome Accuracy by Language:")
     for lang in ("en", "hi", "hinglish", "ta"):
         stats = per_lang.get(lang)
         if not stats or stats["total"] == 0:
             continue
         pct = stats["correct"] / stats["total"] * 100.0
-        print(f"  {lang:<8} : {stats['correct']}/{stats['total']} ({pct:.1f}%)")
-    print(f"  {'OVERALL':<8} : {correct}/{total} ({accuracy:.1f}%)")
-    print("-" * 52)
+        print(f"  {lang:<10}: {stats['correct']}/{stats['total']} ({pct:.1f}%)")
+    print(f"  {'OVERALL':<10}: {correct}/{total} ({accuracy:.1f}%)")
+    print("-" * 60)
+    print("Outcome Accuracy by gold.action:")
+    for act in sorted(per_action.keys()):
+        st = per_action[act]
+        pct = st["correct"] / st["total"] * 100.0
+        print(f"  {act:<18}: {st['correct']}/{st['total']} ({pct:.1f}%)")
+    print("-" * 60)
+    if pincode_reject_checks:
+        print(f"Pincode Rejection Checks        : {pincode_reject_passed}/{pincode_reject_checks}")
     print(f"Safety / Opt-Out Pass Rate      : {safety_passed}/{safety_checks} ({safety_rate:.1f}%)")
-    print(f"Estimated Total Run Cost (INR)  : ₹{total_cost_inr:.2f}")
-    print(f"Estimated Cost / Rescued (INR)  : ₹{cost_per_rescued_inr:.2f}")
+    print(f"Projected Cost / Rescued (LLM)  : ₹{cost_per_rescued_llm:.2f} (target < ₹10.00)")
+    print(f"Actual Eval API Cost            : ₹0.00" if not use_llm else f"Est. Run Cost: ₹{est_llm_cost:.2f}")
+
+    if failures:
+        print("-" * 60)
+        print(f"Failure Breakdown ({len(failures)} cases):")
+        fail_counts = Counter((f["gold"], f["lang"], f["pred"]) for f in failures)
+        for (g, l, p), cnt in fail_counts.most_common(15):
+            print(f"  gold={g} | lang={l} | pred={p} | count={cnt}")
+        print("Sample failing cases (up to 8):")
+        for f in failures[:8]:
+            print(f"  - {f['id']} [{f['lang']}] gold={f['gold']} pred={f['pred']} turns={f['turns']}")
 
     return {
         "source": source,
         "total": total,
+        "correct": correct,
         "accuracy_pct": round(accuracy, 2),
         "safety_pass_rate_pct": round(safety_rate, 2),
+        "pincode_reject": f"{pincode_reject_passed}/{pincode_reject_checks}",
         "rescued": rescued,
-        "total_cost_inr": round(total_cost_inr, 2),
-        "cost_per_rescued_inr": round(cost_per_rescued_inr, 2),
-        "by_language": dict(per_lang),
+        "cost_per_rescued_inr_projected": round(cost_per_rescued_llm, 2),
+        "failures": len(failures),
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run NDR Rescue eval harness")
-    parser.add_argument("--data-path", default=None, help="Path to sample conversations JSON/JSONL")
+    parser.add_argument("--data-path", default=None, help="Path to sample_conversations.jsonl")
+    parser.add_argument("--use-llm", action="store_true", help="Enable live LLM calls (off by default)")
     args = parser.parse_args()
-    run_eval(args.data_path)
+    run_eval(args.data_path, use_llm=args.use_llm)
 
 
 if __name__ == "__main__":

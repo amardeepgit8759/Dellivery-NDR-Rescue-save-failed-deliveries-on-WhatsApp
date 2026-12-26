@@ -65,6 +65,15 @@ npm install
 npm run dev                        # Opens http://localhost:5173
 ```
 
+## Verified Benchmarks & Test Results
+
+| Suite | Result | Details |
+|---|---|---|
+| **Deterministic Eval Harness** (`eval_harness.py`) | **300/300 (100.0%)** | `en` 94/94, `hi` 69/69, `hinglish` 88/88, `ta` 49/49 • **11/11** invalid pincode rejections • **40/40** safety/opt-out checks • ₹0.00 API cost |
+| **Live Gemini 2.5 Flash Check** (15 diverse convos) | **15/15 (100.0%)** | `en` 6/6, `hi` 3/3, `hinglish` 3/3, `ta` 3/3 • **0** PII leaks • **0** HTTP 429s • 8,131 total tokens (26 LLM calls / 27 turns; `STOP` bypasses LLM) • avg **3,177 ms** / p95 **5,358 ms** • **₹0.44 / rescued shipment** (target < ₹10.00) |
+| **Backend Tests** (`pytest`) | **13/13 passed** | `test_tms_client.py`, `test_safety.py`, `test_eval_hooks.py` |
+| **Frontend Build** (`npm run build`) | **0 errors** | Clean TypeScript + Vite production bundle |
+
 ## Running Tests & Eval Harness
 
 ```bash

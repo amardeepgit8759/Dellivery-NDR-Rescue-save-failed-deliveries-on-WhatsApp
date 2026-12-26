@@ -18,15 +18,20 @@ from .agent import (
 from .config import get_settings
 from .db import get_db, init_db
 from .models import Conversation, Message, Shipment, TimelineEvent
+from .poller import BackgroundPoller, poll_once
 from .tms_client import TMSClient, TMSError
 
 settings = get_settings()
+_poller = BackgroundPoller(interval_sec=settings.tms_poll_interval_sec)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    if get_settings().enable_poller:
+        _poller.start()
     yield
+    _poller.stop()
 
 
 app = FastAPI(title="Dellivery NDR Rescue API", version="0.2.0", lifespan=lifespan)
@@ -98,12 +103,102 @@ def _require_eval_hooks() -> None:
         raise HTTPException(status_code=404, detail="Eval hooks are disabled")
 
 
+class _LocalTMS:
+    """In-memory mock TMS adapter used when tms_api_key == 'local' for local Swagger/demo testing."""
+
+    def _log(self, db: Optional[Session], awb: str, conversation_id: str, action: str, payload: dict[str, Any], shipment_id: Optional[int] = None) -> dict[str, Any]:
+        result = {"status": "local_ok", "action": action, "awb": awb, "payload": payload}
+        if db is not None:
+            db.add(TimelineEvent(shipment_id=shipment_id, conversation_id=conversation_id, awb=awb, event_type="tms_write_attempted", payload={"action": action, "local_mock": True, "payload": payload}))
+            db.add(TimelineEvent(shipment_id=shipment_id, conversation_id=conversation_id, awb=awb, event_type="tms_write_succeeded", payload={"action": action, "local_mock": True, "response": result}))
+        return result
+
+    def check_pincode(self, pincode: str) -> dict[str, Any]:
+        return {"pincode": pincode, "serviceable": True}
+
+    def schedule_reattempt(self, awb: str, *, date: str, slot: str, note: str = "", conversation_id: str, db: Optional[Session] = None, shipment_id: Optional[int] = None) -> dict[str, Any]:
+        return self._log(db, awb, conversation_id, "reattempt", {"date": date, "slot": slot, "note": note}, shipment_id)
+
+    def update_address(self, awb: str, *, line1: str, landmark: str, city: str, pincode: str, conversation_id: str, db: Optional[Session] = None, shipment_id: Optional[int] = None) -> dict[str, Any]:
+        return self._log(db, awb, conversation_id, "address", {"line1": line1, "landmark": landmark, "city": city, "pincode": pincode}, shipment_id)
+
+    def switch_to_prepaid(self, awb: str, *, conversation_id: str, db: Optional[Session] = None, shipment_id: Optional[int] = None) -> dict[str, Any]:
+        return self._log(db, awb, conversation_id, "payment_mode", {"mode": "prepaid"}, shipment_id)
+
+    def confirm_rto(self, awb: str, *, reason: str, conversation_id: str, db: Optional[Session] = None, shipment_id: Optional[int] = None) -> dict[str, Any]:
+        return self._log(db, awb, conversation_id, "rto", {"reason": reason}, shipment_id)
+
+    def opt_out(self, awb: str, *, conversation_id: str, db: Optional[Session] = None, shipment_id: Optional[int] = None) -> dict[str, Any]:
+        return self._log(db, awb, conversation_id, "opt_out", {}, shipment_id)
+
+
 @app.post("/api/eval/conversations", response_model=EvalCreateConversationResponse)
 def eval_create_conversation(
     body: EvalCreateConversationRequest,
     db: Session = Depends(get_db),
 ):
     _require_eval_hooks()
+
+    # Local dev shortcut: load shipment directly from SQLite when tms_api_key == "local"
+    if body.tms_api_key.strip().lower() == "local":
+        shipment = db.query(Shipment).filter_by(awb=body.awb).first()
+        if shipment is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Shipment '{body.awb}' not found in local DB. Run seed_pilot first.",
+            )
+        existing_conv = (
+            db.query(Conversation)
+            .filter_by(shipment_id=shipment.id)
+            .order_by(Conversation.updated_at.desc())
+            .first()
+        )
+        if existing_conv is not None:
+            msgs = [MessageOut(text=m.text) for m in existing_conv.messages if m.role == "agent"]
+            if not msgs:
+                msgs = [
+                    MessageOut(
+                        text=generate_opening_message(
+                            awb=shipment.awb,
+                            reason_code=shipment.reason_code,
+                            language=shipment.language,
+                            customer_name=shipment.customer_name,
+                        )
+                    )
+                ]
+            return EvalCreateConversationResponse(conversation_id=existing_conv.id, messages=msgs[:1])
+
+        conv_id = str(uuid.uuid4())
+        conv = Conversation(
+            id=conv_id,
+            shipment_id=shipment.id,
+            awb=shipment.awb,
+            state="OPENING",
+            status="open",
+            language=shipment.language,
+            reason_code=shipment.reason_code,
+            tms_api_key="local",
+        )
+        db.add(conv)
+        db.flush()
+        opening = generate_opening_message(
+            awb=shipment.awb,
+            reason_code=shipment.reason_code,
+            language=shipment.language,
+            customer_name=shipment.customer_name,
+        )
+        db.add(Message(conversation_id=conv.id, role="agent", text=opening, masked_text=opening))
+        db.add(
+            TimelineEvent(
+                shipment_id=shipment.id,
+                conversation_id=conv.id,
+                awb=shipment.awb,
+                event_type="message_sent",
+                payload={"text": opening, "opening": True, "local_mock": True},
+            )
+        )
+        db.commit()
+        return EvalCreateConversationResponse(conversation_id=conv.id, messages=[MessageOut(text=opening)])
 
     # IMPORTANT: Always use tms_api_key from request body (never global env var).
     reason_code = "CUSTOMER_UNAVAILABLE"
@@ -237,8 +332,11 @@ def eval_send_message(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     api_key = conv.tms_api_key or ""
-    with make_tms_client(api_key) as tms:
-        replies = process_customer_message(db, conv, body.text, tms)
+    if api_key.strip().lower() in {"local", "pilot-local-mock", "demo-key"}:
+        replies = process_customer_message(db, conv, body.text, _LocalTMS())  # type: ignore[arg-type]
+    else:
+        with make_tms_client(api_key) as tms:
+            replies = process_customer_message(db, conv, body.text, tms)
 
     return EvalMessageResponse(messages=[MessageOut(text=r["text"]) for r in replies])
 
@@ -422,3 +520,9 @@ def trigger_reminder(
     if res is None:
         return {"sent": False, "message": None}
     return {"sent": True, "message": res}
+
+
+@app.post("/api/ops/poll")
+def trigger_poll(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Run one paginated poll cycle (50/page, rate-limited) against TMS."""
+    return poll_once(db)

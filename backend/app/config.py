@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     tms_timeout_sec: float = 10.0
     tms_max_retries: int = 4
 
+    enable_poller: bool = False
+    tms_poll_interval_sec: int = 60
+    tms_poll_per_page: int = 50
+    pilot_data_dir: str = "../project_data_Accio"
+
     llm_api_key: str = ""
     llm_model: str = "gemini-2.5-flash"
 

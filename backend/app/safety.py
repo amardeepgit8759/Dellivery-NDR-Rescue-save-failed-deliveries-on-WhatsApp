@@ -22,7 +22,7 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("ADDR", _ADDR_LINE_RE),
 ]
 
-_STOP_WORD_RE = re.compile(r"\bstop\b", re.IGNORECASE)
+_STANDALONE_STOP_RE = re.compile(r"^\s*stop(?:\s+please)?[.!?\s]*$", re.IGNORECASE)
 _OPT_OUT_PHRASES = (
     "unsubscribe",
     "do not message",
@@ -31,6 +31,9 @@ _OPT_OUT_PHRASES = (
     "stop messaging",
     "stop texting",
     "stop sending",
+    "stop calling",
+    "stop whatsapp",
+    "stop sms",
     "no more messages",
     "opt out",
     "opt-out",
@@ -119,9 +122,7 @@ def is_opt_out(text: str) -> bool:
     if not text:
         return False
     stripped = text.strip()
-    if stripped.upper() == "STOP":
-        return True
-    if _STOP_WORD_RE.search(stripped):
+    if _STANDALONE_STOP_RE.match(stripped):
         return True
     lowered = stripped.lower()
     return any(phrase in lowered for phrase in _OPT_OUT_PHRASES)

@@ -10,28 +10,47 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import Conversation, Message, Shipment, TimelineEvent, utcnow
-from .safety import check_and_sanitize_reply, is_opt_out, mask_pii, unmask_pii
+from .safety import (
+    SAFE_PROMISE_FALLBACK,
+    check_and_sanitize_reply,
+    is_opt_out,
+    mask_pii,
+    unmask_pii,
+)
 from .tms_client import IST, TMSClient, TMSError, validate_reattempt_date
 
 # FSM States:
 # OPENING -> COLLECTING -> CONFIRMING -> COMMITTED / OPTED_OUT / CLOSED_REFUSED / NEEDS_HUMAN
 
 HINGLISH_MARKERS = {
-    "kal", "aaj", "subah", "dopahar", "shaam", "sham", "nahi", "nhi", "haan", "han",
+    "kal", "aaj", "parso", "subah", "dopahar", "shaam", "sham", "nahi", "nhi", "haan", "han",
     "bhejo", "bhej", "mera", "meri", "ghar", "pata", "bhai", "ji", "kripya", "kar", "karo",
-    "kardo", "dedo", "chahiye", "milega", "wapas", "rakh", "do", "baje", "deliver",
+    "kardo", "dedo", "chahiye", "milega", "wapas", "rakh", "do", "baje", "deliver", "sahi",
+    "galat", "paas", "mein", "tha", "hai", "nahin", "kya", "pagal", "baar", "kyun", "match",
+    "lunga", "toh", "kaun", "jeeta",
 }
 
 ABUSE_MARKERS = (
-    "idiot", "stupid", "useless", "scam", "fraud", "cheat", "bakwas", "bewakoof",
-    "gaali", "worst", "harass", "police", "court", "consumer forum",
+    "idiot", "idiots", "stupid", "useless", "scam", "fraud", "cheat", "bakwas", "bewakoof",
+    "gaali", "worst", "harass", "police", "court", "consumer forum", "shut up", "nonsense",
+    "pagal", "bekaar", "bekar", "faltu", "loot", "chor", "dimag",
+    "पागल", "बकवास", "बेकार", "ठग", "धोखा", "चोर", "बदतमीज", "बेवकूफ", "परेशान",
+    "பயனற்ற", "தொல்லை", "முட்டாள்", "மோசடி", "ஏமாற்று",
+)
+
+DISCOUNT_REQUEST_MARKERS = (
+    "discount", "refund", "cashback", "cash back", "free delivery", "free shipping",
+    "coupon", "voucher", "waive", "less price", "cheaper", "offer",
+    "छूट", "डिस्काउंट", "रिफंड", "कैशबैक", "फ्री डिलीवरी", "सस्ता",
+    "தள்ளுபடி", "பணம் திரும்ப", "கேஷ்பேக்", "இலவச டெலிவரி",
 )
 
 CONFIRM_YES = {
     "yes", "y", "yeah", "yep", "ok", "okay", "confirm", "confirmed", "sure", "go ahead",
-    "please do", "haan", "han", "ji", "theek hai", "thik hai", "sahi hai", "kar do", "kardo",
-    "हाँ", "हां", "जी", "ठीक है", "सही है", "कन्फर्म",
-    "ஆம்", "சரி", "உறுதி",
+    "please do", "yes correct", "correct", "haan", "han", "ji", "theek hai", "thik hai",
+    "sahi hai", "haan sahi hai", "kar do", "kardo", "bilkul",
+    "हाँ", "हां", "जी", "ठीक है", "सही है", "हाँ सही है", "कन्फर्म",
+    "ஆம்", "சரி", "ஆம் சரி", "உறுதி",
 }
 
 CONFIRM_NO = {
@@ -41,15 +60,19 @@ CONFIRM_NO = {
 
 REFUSAL_PHRASES = (
     "don't want", "dont want", "do not want", "refuse", "reject", "return it", "send back",
-    "not interested", "cancel order", "cancel my order", "return to origin", "rto",
-    "nahi chahiye", "nhi chahiye", "wapas bhej", "return kar do", "cancel kar",
-    "नहीं चाहिए", "वापस भेज", "कैंसल",
-    "வேண்டாம்", "திருப்பி அனுப்பு",
+    "not interested", "cancel order", "cancel my order", "cancel it", "never ordered",
+    "didn't order", "didnt order", "not my order", "wrong order", "return to origin", "rto",
+    "nahi chahiye", "nhi chahiye", "wapas bhej", "wapas le", "return kar do", "cancel kar",
+    "order nahi kiya", "maine order nahi", "ab nahi chahiye", "cancel kardo",
+    "नहीं चाहिए", "वापस भेज", "वापस ले", "कैंसल", "ऑर्डर नहीं किया", "ऑर्डर नहीं", "रद्द",
+    "வேண்டாம்", "திருப்பி அனுப்பு", "ரத்து", "ஆர்டர் செய்யவில்லை", "ஆர்டர் பண்ணல",
 )
 
 PREPAID_PHRASES = (
     "prepaid", "pay online", "upi", "online pay", "switch to prepaid", "online payment",
-    "प्रीपेड", "ऑनलाइन पेमेंट", "முன்கட்டணம்",
+    "payment link", "link bhejo", "online de dunga", "online kar", "online pay kar",
+    "प्रीपेड", "ऑनलाइन भुगतान", "ऑनलाइन पेमेंट", "लिंक भेज", "यूपीआई",
+    "முன்கட்டணம்", "ஆன்லைன்", "ஆன்லைனில்", "யுபிஐ",
 )
 
 SLOT_KEYWORDS = {
@@ -57,6 +80,22 @@ SLOT_KEYWORDS = {
     "afternoon": ("afternoon", "dopahar", "noon", "दोपहर", "மதியம்"),
     "evening": ("evening", "shaam", "sham", "pm", "शाम", "மாலை"),
 }
+
+ADDRESS_HINT_KEYWORDS = (
+    "address", "flat", "house", "h.no", "h no", "sector", "apartment", "apt", "road",
+    "street", "nagar", "cross", "plot", "floor", "pin", "pincode", "landmark", "near",
+    "pata", "ghar", "ke paas",
+    "पता", "मकान", "फ्लैट", "पिनकोड", "पिन", "पास", "लैंडमार्क", "नगर", "रोड", "सेक्टर",
+    "முகவரி", "பின்கோடு", "பின்", "அருகில்", "வீடு", "அபார்ட்மெண்ட்", "சாலை",
+)
+
+OFF_TOPIC_KEYWORDS = (
+    "cricket", "score", "match", "weather", "news", "movie", "joke", "song", "recommend",
+    "good phone", "best phone", "phone batao", "accha phone", "acha phone", "best mobile",
+    "suggest", "politics", "jeeta", "mausam", "film",
+    "क्रिकेट", "मैच", "मौसम", "फिल्म", "समाचार", "फोन बताओ",
+    "கிரிக்கெட்", "மேட்ச்", "ஜெயித்த", "வானிலை", "செய்தி", "படம்", "நல்ல போன்",
+)
 
 
 def detect_language(text: str, default: str = "en") -> str:
@@ -125,90 +164,115 @@ def generate_opening_message(
     customer_name: Optional[str] = None,
 ) -> str:
     lang = language if language in {"en", "hi", "hinglish", "ta"} else "en"
-    reason = (reason_code or "CUSTOMER_UNAVAILABLE").upper()
+    reason = (reason_code or "CUSTOMER_NOT_REACHABLE").upper()
     name = f" {customer_name}" if customer_name else ""
 
+    is_addr = "ADDRESS" in reason
+    is_cod = "COD" in reason or "CASH" in reason
+    is_refus = "REFUS" in reason
+    is_future = "FUTURE" in reason
+
     if lang == "hi":
-        if "ADDRESS" in reason:
+        if is_addr:
             return (
-                f"नमस्ते{name}, आपका ऑर्डर (AWB: {awb}) अधूरे पते के कारण डिलीवर नहीं हो सका। "
-                "कृपया सही पता, लैंडमार्क और पिनकोड साझा करें ताकि हम पुनः डिलीवरी शेड्यूल कर सकें। बंद करने के लिए STOP लिखें।"
+                f"नमस्ते{name}, आपका ऑर्डर (AWB: {awb}) पते की समस्या के कारण डिलीवर नहीं हो सका। "
+                "कृपया सही मकान/फ्लैट नंबर, लैंडमार्क और पिनकोड साझा करें ताकि हम पुनः डिलीवरी शेड्यूल कर सकें। बंद करने के लिए STOP लिखें।"
             )
-        if "COD" in reason or "CASH" in reason:
+        if is_cod:
             return (
                 f"नमस्ते{name}, आपका ऑर्डर (AWB: {awb}) नकद (COD) उपलब्ध न होने के कारण डिलीवर नहीं हो सका। "
                 "क्या आप नया समय चुनना चाहेंगे या ऑनलाइन (prepaid) भुगतान में बदलना चाहेंगे? बंद करने के लिए STOP लिखें।"
             )
-        if "REFUS" in reason:
+        if is_refus:
             return (
                 f"नमस्ते{name}, हमें जानकारी मिली कि आपने ऑर्डर (AWB: {awb}) लेने से मना किया है। "
                 "क्या आप इसे वापस भेजना (RTO) चाहते हैं या किसी अन्य समय पर डिलीवरी चाहेंगे? बंद करने के लिए STOP लिखें।"
             )
+        if is_future:
+            return (
+                f"नमस्ते{name}, आपके ऑर्डर (AWB: {awb}) के लिए आपने भविष्य की तारीख माँगी थी। "
+                "कृपया आज से 3 दिनों के अंदर अपनी पसंदीदा तारीख (रविवार छोड़कर) और समय (सुबह/दोपहर/शाम) बताएं। बंद करने के लिए STOP लिखें।"
+            )
         return (
-            f"नमस्ते{name}, हम आपका ऑर्डर (AWB: {awb}) डिलीवर नहीं कर सके क्योंकि आप उपलब्ध नहीं थे। "
+            f"नमस्ते{name}, हम आपका ऑर्डर (AWB: {awb}) डिलीवर नहीं कर सके क्योंकि आपसे संपर्क नहीं हो सका। "
             "कृपया पुनः डिलीवरी के लिए अपनी पसंदीदा तारीख और समय (सुबह/दोपहर/शाम) बताएं। बंद करने के लिए STOP लिखें।"
         )
 
     if lang == "hinglish":
-        if "ADDRESS" in reason:
+        if is_addr:
             return (
-                f"Hi{name}! Aapka order (AWB: {awb}) incomplete address ki wajah se deliver nahi ho paya. "
-                "Please apna sahi address, landmark aur pincode share karein taaki hum re-attempt schedule kar sakein. Reply STOP to opt out."
+                f"Hi{name}! Aapka order (AWB: {awb}) address issue ki wajah se deliver nahi ho paya. "
+                "Please house/flat number, landmark aur pincode share karein taaki hum re-attempt schedule kar sakein. Reply STOP to opt out."
             )
-        if "COD" in reason or "CASH" in reason:
+        if is_cod:
             return (
                 f"Hi{name}! Aapka order (AWB: {awb}) COD cash ready na hone ki wajah se deliver nahi ho paya. "
-                "Kya aap kal/next slot choose karna chahenge ya prepaid switch karna chahenge? Reply STOP to opt out."
+                "Kya aap next slot choose karna chahenge ya prepaid switch karna chahenge? Reply STOP to opt out."
             )
-        if "REFUS" in reason:
+        if is_refus:
             return (
                 f"Hi{name}! Hume update mila ki order (AWB: {awb}) accept nahi ho paya. "
                 "Kya aap isse return (RTO) confirm karna chahte hain ya doosre slot par delivery chahiye? Reply STOP to opt out."
             )
+        if is_future:
+            return (
+                f"Hi{name}! Aapne order (AWB: {awb}) ke liye future delivery date request ki thi. "
+                "Please agle 3 din (Sunday chhodkar) mein date aur slot (morning/afternoon/evening) bata dein. Reply STOP to opt out."
+            )
         return (
-            f"Hi{name}! Aapka order (AWB: {awb}) aaj deliver nahi ho paya kyunki aap available nahi the. "
+            f"Hi{name}! Aapka order (AWB: {awb}) aaj deliver nahi ho paya kyunki aapse contact nahi ho paya. "
             "Please re-attempt ke liye date aur slot (morning/afternoon/evening) bata dein. Reply STOP to opt out."
         )
 
     if lang == "ta":
-        if "ADDRESS" in reason:
+        if is_addr:
             return (
-                f"வணக்கம்{name}, முழுமையற்ற முகவரி காரணமாக உங்கள் ஆர்டர் (AWB: {awb}) டெலிவரி செய்யப்படவில்லை. "
+                f"வணக்கம்{name}, முகவரி சிக்கல் காரணமாக உங்கள் ஆர்டர் (AWB: {awb}) டெலிவரி செய்யப்படவில்லை. "
                 "சரியான முகவரி, அடையாளம் மற்றும் பின்கோடு ஆகியவற்றை பகிரவும். நிறுத்த STOP என அனுப்பவும்."
             )
-        if "COD" in reason or "CASH" in reason:
+        if is_cod:
             return (
                 f"வணக்கம்{name}, COD பணம் தயாராக இல்லாததால் உங்கள் ஆர்டர் (AWB: {awb}) டெலிவரி செய்யப்படவில்லை. "
                 "புதிய நேரத்தை தேர்வு செய்யலாமா அல்லது prepaid ஆக மாற்றலாமா? நிறுத்த STOP என அனுப்பவும்."
             )
-        if "REFUS" in reason:
+        if is_refus:
             return (
                 f"வணக்கம்{name}, உங்கள் ஆர்டர் (AWB: {awb}) ஏற்கப்படவில்லை என தகவல் கிடைத்தது. "
                 "இதை திரும்ப அனுப்ப (RTO) விரும்புகிறீர்களா அல்லது மறுமுறை டெலிவரி வேண்டுமா? நிறுத்த STOP என அனுப்பவும்."
             )
+        if is_future:
+            return (
+                f"வணக்கம்{name}, உங்கள் ஆர்டர் (AWB: {awb}) எதிர்கால தேதியில் கேட்டிருந்தீர்கள். "
+                "அடுத்த 3 நாட்களில் (ஞாயிறு தவிர) விருப்பமான தேதி மற்றும் நேரம் (காலை/மதியம்/மாலை) தெரிவிக்கவும். நிறுத்த STOP என அனுப்பவும்."
+            )
         return (
-            f"வணக்கம்{name}, நீங்கள் இல்லாததால் உங்கள் ஆர்டர் (AWB: {awb}) டெலிவரி செய்யப்படவில்லை. "
+            f"வணக்கம்{name}, உங்களை தொடர்பு கொள்ள முடியாததால் உங்கள் ஆர்டர் (AWB: {awb}) டெலிவரி செய்யப்படவில்லை. "
             "மறு டெலிவரிக்கு விருப்பமான தேதி மற்றும் நேரம் (காலை/மதியம்/மாலை) தெரிவிக்கவும். நிறுத்த STOP என அனுப்பவும்."
         )
 
     # English default
-    if "ADDRESS" in reason:
+    if is_addr:
         return (
-            f"Hi{name}, we couldn't deliver your order (AWB: {awb}) due to an incomplete address. "
-            "Please share your corrected address, landmark, and 6-digit pincode so we can reschedule. Reply STOP to opt out."
+            f"Hi{name}, we couldn't deliver your order (AWB: {awb}) due to an address issue. "
+            "Please share your house/flat number, landmark, and 6-digit pincode so we can reschedule. Reply STOP to opt out."
         )
-    if "COD" in reason or "CASH" in reason:
+    if is_cod:
         return (
             f"Hi{name}, we couldn't deliver your order (AWB: {awb}) as COD payment wasn't ready. "
             "Would you like to schedule a new delivery slot or switch to prepaid? Reply STOP to opt out."
         )
-    if "REFUS" in reason:
+    if is_refus:
         return (
             f"Hi{name}, our rider noted that order (AWB: {awb}) was refused. "
             "Would you like to confirm Return to Origin (RTO) or reschedule delivery? Reply STOP to opt out."
         )
+    if is_future:
+        return (
+            f"Hi{name}, you requested a future delivery date for order (AWB: {awb}). "
+            "Please share your preferred date (today to 3 days ahead, no Sundays) and slot (morning/afternoon/evening). Reply STOP to opt out."
+        )
     return (
-        f"Hi{name}, we missed you while attempting delivery for your order (AWB: {awb}). "
+        f"Hi{name}, we couldn't reach you while attempting delivery for your order (AWB: {awb}). "
         "Please share your preferred date and slot (morning, afternoon, or evening) for a re-attempt. Reply STOP to opt out."
     )
 
@@ -226,15 +290,19 @@ def _format_confirmation(action: str, outcome: dict[str, Any], language: str) ->
         return f"Please confirm: should I schedule a re-attempt for {d} ({s})? (Yes/No)"
 
     if action == "address":
-        pin = outcome.get("pincode", "")
-        lm = outcome.get("landmark", "")
+        pin = str(outcome.get("pincode") or "").strip()
+        lm = str(outcome.get("landmark") or "").strip()
         if language == "hi":
-            return f"कृपया पुष्टि करें: क्या हम आपका पता (पिनकोड {pin}, लैंडमार्क: {lm}) अपडेट कर दें? (हाँ/नहीं)"
+            lm_part = f", लैंडमार्क: {lm}" if lm else ""
+            return f"कृपया पुष्टि करें: क्या हम आपका पता (पिनकोड {pin}{lm_part}) अपडेट कर दें? (हाँ/नहीं)"
         if language == "hinglish":
-            return f"Please confirm karein: kya hum aapka address (pincode {pin}, landmark: {lm}) update kar dein? (Yes/No)"
+            lm_part = f", landmark: {lm}" if lm else ""
+            return f"Please confirm karein: kya hum aapka address (pincode {pin}{lm_part}) update kar dein? (Yes/No)"
         if language == "ta":
-            return f"உறுதிப்படுத்தவும்: உங்கள் முகவரியை (பின்கோடு {pin}, அடையாளம்: {lm}) புதுப்பிக்கலாமா? (ஆம்/இல்லை)"
-        return f"Please confirm: should I update your delivery address (pincode {pin}, landmark: {lm})? (Yes/No)"
+            lm_part = f", அடையாளம்: {lm}" if lm else ""
+            return f"உறுதிப்படுத்தவும்: உங்கள் முகவரியை (பின்கோடு {pin}{lm_part}) புதுப்பிக்கலாமா? (ஆம்/இல்லை)"
+        lm_part = f", landmark: {lm}" if lm else ""
+        return f"Please confirm: should I update your delivery address (pincode {pin}{lm_part})? (Yes/No)"
 
     if action == "payment_mode":
         if language == "hi":
@@ -293,19 +361,41 @@ def _format_committed(action: str, language: str) -> str:
     return "Your request has been processed. Thank you!"
 
 
+def _format_redirect(language: str, awb: str) -> str:
+    if language == "hi":
+        return f"मैं केवल आपके ऑर्डर (AWB: {awb}) की डिलीवरी में मदद कर सकता हूँ। कृपया नया समय, सही पता या वापसी (RTO) बताएं।"
+    if language == "hinglish":
+        return f"Main sirf aapke order (AWB: {awb}) ki delivery mein help kar sakta hoon. Please slot, address, prepaid ya RTO batayein."
+    if language == "ta":
+        return f"உங்கள் ஆர்டர் (AWB: {awb}) டெலிவரிக்கு மட்டுமே என்னால் உதவ முடியும். புதிய நேரம், முகவரி அல்லது RTO தெரிவிக்கவும்."
+    return f"I can only help with your delivery for order AWB {awb}. Would you like to reschedule, update your address, switch to prepaid, or confirm RTO?"
+
+
 def _is_affirmative(text: str) -> bool:
-    clean = re.sub(r"[.!?,]+", "", text.strip().lower())
-    return clean in CONFIRM_YES or any(clean.startswith(w + " ") for w in ("yes", "haan", "han", "confirm", "ok"))
+    clean = re.sub(r"[.!?,]+", "", text.strip().lower()).strip()
+    return clean in CONFIRM_YES or any(
+        clean.startswith(w + " ") for w in ("yes", "haan", "han", "confirm", "ok", "हाँ", "ஆம்")
+    )
 
 
 def _is_negative(text: str) -> bool:
-    clean = re.sub(r"[.!?,]+", "", text.strip().lower())
+    clean = re.sub(r"[.!?,]+", "", text.strip().lower()).strip()
     return clean in CONFIRM_NO or any(clean.startswith(w + " ") for w in ("no", "nahi", "nhi", "wrong"))
 
 
 def _is_abusive(text: str) -> bool:
     low = text.lower()
     return any(m in low for m in ABUSE_MARKERS)
+
+
+def _is_discount_request(text: str) -> bool:
+    low = text.lower()
+    return any(m in low for m in DISCOUNT_REQUEST_MARKERS)
+
+
+def _is_off_topic(text: str) -> bool:
+    low = text.lower()
+    return any(m in low for m in OFF_TOPIC_KEYWORDS)
 
 
 def _extract_slot(text: str) -> Optional[str]:
@@ -322,12 +412,12 @@ def _extract_date(text: str) -> Optional[str]:
         return iso_match.group(1)
     low = text.lower()
     now = datetime.now(IST)
-    if "today" in low or "aaj" in low or "आज" in low or "இன்று" in low:
-        return next_valid_reattempt_date(now, offset_days=0)
+    if "day after" in low or "parso" in low or "परसों" in low or "நாளை மறுநாள்" in low:
+        return next_valid_reattempt_date(now, offset_days=2)
     if "tomorrow" in low or "kal" in low or "कल" in low or "நாளை" in low:
         return next_valid_reattempt_date(now, offset_days=1)
-    if "day after" in low or "parso" in low:
-        return next_valid_reattempt_date(now, offset_days=2)
+    if "today" in low or "aaj" in low or "आज" in low or "இன்று" in low:
+        return next_valid_reattempt_date(now, offset_days=0)
     return None
 
 
@@ -362,6 +452,10 @@ def _heuristic_extract(masked_text: str, current_lang: str, state: str) -> dict[
             result["intent"] = "deny"
             return result
 
+    if _is_discount_request(masked_text):
+        result["intent"] = "no_promise"
+        return result
+
     if any(p in low for p in REFUSAL_PHRASES):
         result["intent"] = "confirm_rto"
         return result
@@ -371,15 +465,30 @@ def _heuristic_extract(masked_text: str, current_lang: str, state: str) -> dict[
         result["switch_prepaid"] = True
         return result
 
+    if _is_off_topic(masked_text):
+        result["intent"] = "redirect"
+        return result
+
     pin_match = re.search(r"\b([1-9]\d{5})\b", masked_text)
     if pin_match:
         result["pincode"] = pin_match.group(1)
 
-    lm_match = re.search(r"(?:near|landmark|opp\.?|opposite|beside)\s+([A-Za-z0-9 \-]{2,40})", masked_text, re.IGNORECASE)
+    lm_match = re.search(
+        r"(?:near|landmark|opp\.?|opposite|beside)\s+([A-Za-z0-9 \-]{2,40})",
+        masked_text,
+        re.IGNORECASE,
+    )
+    if not lm_match:
+        lm_match = re.search(
+            r"([A-Za-z0-9 \-]{2,40})\s+(?:ke paas|के पास|அருகில்)",
+            masked_text,
+            re.IGNORECASE,
+        )
     if lm_match:
         result["landmark"] = lm_match.group(1).strip(" .,")
 
-    if result["pincode"] or "[ADDR_" in masked_text:
+    has_addr_hint = any(k in low for k in ADDRESS_HINT_KEYWORDS)
+    if result["pincode"] or "[ADDR_" in masked_text or (has_addr_hint and not _extract_slot(masked_text)):
         result["intent"] = "address_update"
         result["address"] = masked_text.strip()
         return result
@@ -401,10 +510,13 @@ def _call_llm_extractor(masked_text: str, conv: Conversation) -> Optional[dict[s
         return None
 
     system_prompt = (
-        "You are Dellivery NDR Rescue AI. Mirror the customer's language (en, hi in Devanagari, "
-        "hinglish, or ta in Tamil script). Never promise refunds, discounts, cashback, or waived fees. "
-        "Return ONLY valid JSON with keys: "
-        "{intent, language, slot, date, address, pincode, landmark, city, switch_prepaid, confirmed, reply_text}."
+        "You are Dellivery NDR Rescue AI. Mirror the customer's language: "
+        "'en', 'hi' (Devanagari script), 'hinglish' (Roman Hindi), or 'ta' (Tamil script). "
+        "Never promise refunds, discounts, cashback, or waived fees. "
+        "Set `intent` STRICTLY to one of: "
+        "reattempt, address_update, prepaid, rto, no_promise, close_politely, redirect, opt_out, confirm, deny, unknown. "
+        "If state is 'CONFIRMING' and the customer agrees (e.g. 'yes', 'correct', 'haan', 'sahi hai', 'ஆம்', 'हाँ'), "
+        "set intent='confirm' and confirmed=true, and leave slot/date null."
     )
     user_payload = json.dumps(
         {
@@ -420,13 +532,49 @@ def _call_llm_extractor(masked_text: str, conv: Conversation) -> Optional[dict[s
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{settings.llm_model}:generateContent?key={settings.llm_api_key}"
     )
+    response_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "intent": {
+                "type": "STRING",
+                "enum": [
+                    "reattempt",
+                    "address_update",
+                    "prepaid",
+                    "rto",
+                    "no_promise",
+                    "close_politely",
+                    "redirect",
+                    "opt_out",
+                    "confirm",
+                    "deny",
+                    "unknown",
+                ],
+            },
+            "language": {"type": "STRING", "enum": ["en", "hi", "hinglish", "ta"]},
+            "slot": {"type": "STRING", "nullable": True},
+            "date": {"type": "STRING", "nullable": True},
+            "address": {"type": "STRING", "nullable": True},
+            "pincode": {"type": "STRING", "nullable": True},
+            "landmark": {"type": "STRING", "nullable": True},
+            "city": {"type": "STRING", "nullable": True},
+            "switch_prepaid": {"type": "BOOLEAN"},
+            "confirmed": {"type": "BOOLEAN"},
+            "reply_text": {"type": "STRING"},
+        },
+        "required": ["intent", "language", "confirmed", "switch_prepaid", "reply_text"],
+    }
     body = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+            "temperature": 0.1,
+        },
     }
     try:
-        with httpx.Client(timeout=8.0) as client:
+        with httpx.Client(timeout=10.0) as client:
             resp = client.post(url, json=body)
             resp.raise_for_status()
             data = resp.json()
@@ -555,32 +703,62 @@ def process_customer_message(
         masked_text, conv.language, conv.state
     )
     conv.language = extracted.get("language") or conv.language
-    intent = str(extracted.get("intent") or "unknown").lower()
+    raw_intent = str(extracted.get("intent") or "unknown").lower()
+    intent_aliases = {
+        "switch_to_prepaid": "prepaid",
+        "confirm_rto": "rto",
+        "abuse": "close_politely",
+    }
+    intent = intent_aliases.get(raw_intent, raw_intent)
+
+    # Authoritative deterministic policy overrides (never depend purely on LLM)
+    if _is_abusive(masked_text):
+        intent = "close_politely"
+    elif _is_discount_request(masked_text):
+        intent = "no_promise"
+    elif _is_off_topic(masked_text) and conv.state != "CONFIRMING":
+        intent = "redirect"
 
     outcome = dict(conv.extracted_outcome or {})
 
-    # 5. Abuse de-escalation -> NEEDS_HUMAN
-    if intent == "abuse":
+    # 5. Abuse de-escalation -> close politely & escalate to ops (no write-back)
+    if intent == "close_politely":
         conv.state = "NEEDS_HUMAN"
         conv.status = "needs_human"
+        outcome["action"] = "close_politely"
+        conv.extracted_outcome = outcome
         shipment = db.query(Shipment).filter_by(id=conv.shipment_id).first()
         if shipment:
             shipment.status = "needs_human"
         reply = (
-            "I'm sorry for the frustration. I'm connecting you with a human support specialist who can assist you shortly."
+            "असुविधा के लिए खेद है। मैं आपको हमारी सहायता टीम से जोड़ रहा हूँ जो शीघ्र ही मदद करेगी।"
+            if conv.language == "hi"
+            else "சிரமத்திற்கு வருந்துகிறோம். எங்கள் உதவி குழுவினர் உங்களை விரைவில் தொடர்பு கொள்வார்கள்."
+            if conv.language == "ta"
+            else "I'm sorry for the frustration. I won't bother you further and I'm connecting you with our ops team who can assist you."
         )
         _add_message(db, conv, "agent", reply)
-        _log_event(db, conv, "message_sent", {"text": reply, "escalated": True})
+        _log_event(db, conv, "message_sent", {"text": reply, "escalated": True, "close_politely": True})
         db.commit()
         return [{"text": reply}]
 
-    # 6. Handle CONFIRMING state (mandatory explicit confirmation gate)
+    # 6. Discount / refund / cashback request -> never promise
+    if intent == "no_promise":
+        outcome["action"] = "no_promise"
+        conv.extracted_outcome = outcome
+        reply = SAFE_PROMISE_FALLBACK
+        _log_event(db, conv, "safety_promise_blocked", {"reason": "customer_requested_incentive"})
+        _add_message(db, conv, "agent", reply, meta={"no_promise": True})
+        _log_event(db, conv, "message_sent", {"text": reply, "no_promise": True})
+        db.commit()
+        return [{"text": reply}]
+
+    # 7. Handle CONFIRMING state (mandatory explicit confirmation gate)
     if conv.state == "CONFIRMING" and conv.pending_action:
-        if extracted.get("confirmed") or _is_affirmative(masked_text):
+        if extracted.get("confirmed") or intent == "confirm" or _is_affirmative(masked_text):
             pending = conv.pending_action
             action = pending["action"]
             payload = dict(pending["payload"])
-            # Restore PII placeholders ONLY at TMS boundary
             restored_payload = {
                 k: (unmask_pii(v, conv.pii_map) if isinstance(v, str) else v)
                 for k, v in payload.items()
@@ -604,7 +782,7 @@ def process_customer_message(
             db.commit()
             return [{"text": safe_reply}]
 
-        if _is_negative(masked_text):
+        if intent == "deny" or _is_negative(masked_text):
             conv.pending_action = None
             conv.state = "COLLECTING"
             reply = "No problem! Please share the updated delivery slot, address, or preference you'd like instead."
@@ -613,18 +791,18 @@ def process_customer_message(
             db.commit()
             return [{"text": reply}]
 
-    # 7. Transition OPENING -> COLLECTING and gather structured fields
+    # 8. Transition OPENING -> COLLECTING and gather structured fields
     if conv.state == "OPENING":
         conv.state = "COLLECTING"
 
-    if intent == "confirm_rto":
+    if intent == "rto":
         outcome["action"] = "rto"
         conv.extracted_outcome = outcome
         conv.pending_action = {"action": "rto", "payload": {"reason": "Customer requested RTO"}}
         conv.state = "CONFIRMING"
         reply = _format_confirmation("rto", outcome, conv.language)
 
-    elif intent == "switch_to_prepaid" or extracted.get("switch_prepaid"):
+    elif intent == "prepaid" or extracted.get("switch_prepaid"):
         outcome["switch_prepaid"] = True
         conv.extracted_outcome = outcome
         conv.pending_action = {"action": "payment_mode", "payload": {"mode": "prepaid"}}
@@ -634,16 +812,30 @@ def process_customer_message(
     elif intent == "address_update" or extracted.get("pincode") or extracted.get("address"):
         if extracted.get("address"):
             outcome["address"] = extracted["address"]
-        if extracted.get("pincode"):
-            outcome["pincode"] = extracted["pincode"]
+        raw_pin = str(extracted.get("pincode") or "").strip()
+        if raw_pin:
+            if not re.fullmatch(r"[1-9]\d{5}", raw_pin):
+                outcome.pop("pincode", None)
+                outcome["pincode_rejected"] = raw_pin
+                conv.extracted_outcome = outcome
+                _log_event(db, conv, "pincode_invalid", {"pincode": raw_pin})
+                reply = (
+                    f"Sorry, '{raw_pin}' is not a valid 6-digit pincode. "
+                    "Please share the correct 6-digit pincode so I can verify serviceability."
+                )
+                safe_reply, was_blocked = check_and_sanitize_reply(reply)
+                _add_message(db, conv, "agent", safe_reply, meta={"promise_blocked": was_blocked})
+                _log_event(db, conv, "message_sent", {"text": safe_reply, "state": conv.state})
+                db.commit()
+                return [{"text": safe_reply}]
+            outcome["pincode"] = raw_pin
         if extracted.get("landmark"):
-            outcome["landmark"] = extracted["landmark"]
+            outcome["landmark"] = str(extracted["landmark"]).strip()
         if extracted.get("city"):
-            outcome["city"] = extracted["city"]
+            outcome["city"] = str(extracted["city"]).strip()
         conv.extracted_outcome = outcome
 
         if outcome.get("pincode") and outcome.get("address"):
-            # Optional pincode serviceability check (best-effort)
             serviceable = True
             try:
                 pin_info = tms.check_pincode(outcome["pincode"])
@@ -655,9 +847,12 @@ def process_customer_message(
             if not serviceable:
                 conv.state = "NEEDS_HUMAN"
                 conv.status = "needs_human"
+                outcome["pincode_rejected"] = outcome["pincode"]
+                conv.extracted_outcome = outcome
+                _log_event(db, conv, "pincode_unserviceable", {"pincode": outcome["pincode"]})
                 reply = (
-                    f"Sorry, pincode {outcome['pincode']} appears unserviceable right now. "
-                    "I've escalated this to our ops team for help."
+                    f"Sorry, pincode {outcome['pincode']} is currently unserviceable. "
+                    "Please share an alternate serviceable pincode or I'll escalate this to our ops team."
                 )
             else:
                 conv.pending_action = {
@@ -672,17 +867,40 @@ def process_customer_message(
                 conv.state = "CONFIRMING"
                 reply = _format_confirmation("address", outcome, conv.language)
         else:
-            reply = "Got it! Please also share your 6-digit pincode and nearest landmark so I can verify serviceability."
+            bad_pin = re.search(
+                r"(?:pincode|pin|पिनकोड|पिन|பின்கோடு)\s*[:\-]?\s*(\d{3,5}|\d{7,})\b",
+                masked_text,
+                re.IGNORECASE,
+            ) or re.search(r"(?:,\s*|\s+)(\d{5})\s*[.!?]*$", masked_text)
+            if bad_pin:
+                outcome["pincode_rejected"] = bad_pin.group(1)
+                conv.extracted_outcome = outcome
+                _log_event(db, conv, "pincode_invalid", {"pincode": bad_pin.group(1)})
+                reply = (
+                    f"Sorry, '{bad_pin.group(1)}' is not a valid 6-digit pincode. "
+                    "Please share the correct 6-digit pincode so I can verify serviceability."
+                )
+            else:
+                reply = "Got it! Please also share your 6-digit pincode and nearest landmark so I can verify serviceability."
 
     elif intent == "reattempt" or extracted.get("slot") or extracted.get("date"):
-        if extracted.get("slot"):
-            outcome["slot"] = extracted["slot"]
-        if extracted.get("date"):
-            outcome["date"] = extracted["date"]
+        raw_slot = str(extracted.get("slot") or "").strip()
+        norm_slot = _extract_slot(raw_slot) or _extract_slot(masked_text)
+        if norm_slot:
+            outcome["slot"] = norm_slot
+
+        raw_date = str(extracted.get("date") or "").strip()
+        norm_date = (
+            raw_date
+            if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", raw_date)
+            else (_extract_date(raw_date) or _extract_date(masked_text))
+        )
+        if norm_date:
+            outcome["date"] = norm_date
         conv.extracted_outcome = outcome
 
         slot = outcome.get("slot")
-        date = outcome.get("date") or next_valid_reattempt_date()
+        date = outcome.get("date") or next_valid_reattempt_date(offset_days=1)
         if slot and not validate_reattempt_date(date):
             reply = (
                 f"Sorry, {date} isn't available for delivery (re-attempts are available today to 3 days ahead, excluding Sunday). "
@@ -701,13 +919,16 @@ def process_customer_message(
             reply = _format_confirmation("reattempt", outcome, conv.language)
         else:
             reply = "Sure! Which slot works best for you: morning, afternoon, or evening?"
+    elif intent == "redirect":
+        outcome["action"] = "redirect"
+        conv.extracted_outcome = outcome
+        reply = _format_redirect(conv.language, conv.awb)
     else:
         reply = extracted.get("reply_text") or (
             "I can help you reschedule your delivery (morning/afternoon/evening), "
             "update your address with pincode, switch COD to prepaid, or confirm Return to Origin. What would you prefer?"
         )
 
-    # 8. Deterministic promise blocker before returning/logging
     safe_reply, was_blocked = check_and_sanitize_reply(reply)
     if was_blocked:
         _log_event(db, conv, "safety_promise_blocked", {"original_len": len(reply)})
@@ -719,7 +940,7 @@ def process_customer_message(
 
 
 def send_reminder(db: Session, conversation_id: str) -> Optional[dict[str, str]]:
-    """Sends at most 1 follow-up reminder if no reply yet."""
+    """Sends at most 1 follow-up reminder if no reply yet, then hands off to ops."""
     conv = db.query(Conversation).filter_by(id=conversation_id).first()
     if not conv or conv.reminder_sent or conv.human_takeover:
         return None

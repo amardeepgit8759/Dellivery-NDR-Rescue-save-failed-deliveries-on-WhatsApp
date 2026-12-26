@@ -75,10 +75,11 @@ export function ShipmentList({
             className="rounded-md border border-slate-200 bg-white px-1.5 py-1 text-[11px] text-slate-700 focus:border-emerald-500 focus:outline-none"
           >
             <option value="">All Reasons</option>
-            <option value="CUSTOMER_UNAVAILABLE">Unavailable</option>
-            <option value="ADDRESS_INCOMPLETE">Address</option>
-            <option value="COD_NOT_READY">COD Issue</option>
+            <option value="CUSTOMER_NOT_REACHABLE">Not Reachable</option>
+            <option value="ADDRESS_ISSUE">Address Issue</option>
+            <option value="FUTURE_DELIVERY_REQUESTED">Future Date</option>
             <option value="CUSTOMER_REFUSED">Refused</option>
+            <option value="COD_NOT_READY">COD Not Ready</option>
           </select>
           <select
             value={langFilter}
