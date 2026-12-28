@@ -25,8 +25,8 @@ flowchart LR
 
 ## Live Deployment & Screenshots
 
-- **Live Backend URL:** `https://ndr-rescue-api-07cp.onrender.com/docs` *(placeholder)*
-- **Live Ops Console URL:** `ndr-rescue-dashboard.onrender.com/` *(placeholder)*
+- **Live Backend URL:** `https://ndr-rescue-api-07cp.onrender.com/docs` 
+- **Live Ops Console URL:** `ndr-rescue-dashboard.onrender.com/` 
 - **Screenshots:**
   - `docs/screenshots/ops-console.png` *(placeholder — MetricsBar + ShipmentList + ChatView + TimelinePanel)*
   - `docs/screenshots/human-takeover.png` *(placeholder — Human Takeover toggle & 1-reminder cap)*
